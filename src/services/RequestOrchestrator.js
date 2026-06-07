@@ -1,7 +1,8 @@
 // src/services/RequestOrchestrator.js
-// Cola FIFO, 1 concurrencia, timeout por job para que peticiones lentas no bloqueen.
+// Cola FIFO con límite de 10 preguntas, concurrencia 1, timeout por job.
 import _logger from '../lib/logger.js';
 import { resetSessionCache } from '../lib/mcpClient.js';
+import { QueueFullError } from '../lib/errors.js';
 
 const logger = typeof _logger?.info === 'function' ? _logger : {
   info: (...a) => console.log('[INFO]', ...a),
@@ -12,33 +13,55 @@ const logger = typeof _logger?.info === 'function' ? _logger : {
 const JOB_TIMEOUT_MSG = 'Job timeout';
 
 /**
- * Orquestador: cola de peticiones, procesamiento secuencial, timeout por job.
- * Garantiza orden (FIFO) y que una petición lenta no bloquee al resto.
- * Soporta hasta 10 preguntas consecutivas en cola.
+ * Orquestador: cola de peticiones con límite estricto de 10.
+ * Procesamiento secuencial (concurrency=1), timeout por job.
+ * Garantiza orden FIFO y que una petición lenta no bloquee al resto.
  */
 export class RequestOrchestrator {
   constructor(options = {}) {
     this.concurrency = options.concurrency ?? 1;
-    this.cooldownMs = options.cooldownMs ?? 200; // Reducido para mayor fluidez
-    this.maxRetries = options.maxRetries ?? 1;   // Menos reintentos para evitar bloqueos
-    this.jobTimeoutMs = options.jobTimeoutMs ?? 120_000; // 120s timeout
+    this.cooldownMs = options.cooldownMs ?? 200;
+    this.maxRetries = options.maxRetries ?? 1;
+    this.jobTimeoutMs = options.jobTimeoutMs ?? 120_000;
+    this.maxQueueSize = options.maxQueueSize ?? 10;
 
     this.queue = [];
     this.running = 0;
     this.processing = false;
-    this.currentJobController = null; // Para cancelar jobs pendientes
   }
 
+  /** Número de jobs en espera (sin contar el que se está ejecutando). */
+  get pending() {
+    return this.queue.length;
+  }
+
+  /** Número total de jobs (en cola + ejecutándose). */
+  get size() {
+    return this.queue.length + this.running;
+  }
+
+  /**
+   * Encola un job. Lanza QueueFullError si la cola ya tiene 10 pendientes.
+   * @param {Function} jobFn - Función async a ejecutar.
+   * @returns {{ position: number }} Posición en la cola.
+   */
   enqueue(jobFn) {
     if (typeof jobFn !== 'function') {
       throw new TypeError('RequestOrchestrator.enqueue requiere una función');
     }
-    const queuePosition = this.queue.length + (this.running > 0 ? 1 : 0);
-    logger.info(`[Orchestrator] Job encolado. Posición: ${queuePosition}`);
+
+    if (this.queue.length >= this.maxQueueSize) {
+      throw new QueueFullError(
+        `La cola está llena (${this.maxQueueSize} preguntas pendientes). Intenta de nuevo en unos segundos.`
+      );
+    }
+
+    const position = this.queue.length + (this.running > 0 ? 1 : 0);
+    logger.info(`[Orchestrator] Job encolado. Posición: ${position}, pendientes: ${this.queue.length + 1}`);
     this.queue.push(jobFn);
-    
-    // Procesar la cola de forma asíncrona sin esperar
+
     setImmediate(() => this.#processQueue());
+    return { position };
   }
 
   async #processQueue() {
@@ -52,7 +75,6 @@ export class RequestOrchestrator {
       logger.info(`[Orchestrator] Iniciando job (cola restante: ${rest})`);
       this.running++;
 
-      // Ejecutar sin await para no bloquear el loop
       this.#executeWithBackoff(jobFn)
         .catch(err => {
           logger.error('[Orchestrator] Trabajo falló definitivamente:', err?.message || err);
@@ -60,23 +82,19 @@ export class RequestOrchestrator {
         .finally(async () => {
           logger.info('[Orchestrator] Job terminado');
           this.running--;
-          this.currentJobController = null;
-          
+
           if (this.cooldownMs > 0) {
             await new Promise(res => setTimeout(res, this.cooldownMs));
           }
-          
-          // Resetear processing para permitir el siguiente ciclo
+
           this.processing = false;
-          
-          // Continuar procesando si hay más jobs
+
           if (this.queue.length > 0) {
             setImmediate(() => this.#processQueue());
           }
         });
     }
-    
-    // Si no hay jobs en ejecución, liberar processing
+
     if (this.running === 0) {
       this.processing = false;
     }
@@ -93,8 +111,8 @@ export class RequestOrchestrator {
       } catch (err) {
         if (err?.message === JOB_TIMEOUT_MSG) {
           logger.warn('[Orchestrator] Job superó timeout, reiniciando sesión MCP...');
-          resetSessionCache(); // Limpiar sesión cacheada para forzar reconexión
-          throw err; // No reintentar timeout
+          resetSessionCache();
+          throw err;
         }
         attempt++;
         if (attempt > this.maxRetries) throw err;
@@ -108,15 +126,11 @@ export class RequestOrchestrator {
 
   #runWithTimeout(jobFn) {
     return new Promise((resolve, reject) => {
-      const controller = new AbortController();
-      this.currentJobController = controller;
-      
       const timer = setTimeout(() => {
         logger.warn(`[Orchestrator] Timeout de ${this.jobTimeoutMs}ms alcanzado`);
-        if (controller) controller.abort();
         reject(new Error(JOB_TIMEOUT_MSG));
       }, this.jobTimeoutMs);
-      
+
       Promise.resolve(jobFn())
         .then(res => {
           clearTimeout(timer);

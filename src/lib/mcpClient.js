@@ -1,16 +1,15 @@
 // src/lib/mcpClient.js
-// Cliente MCP que llama al servidor DeepWiki por HTTP. Compatible con 2024-11-05 y sesión opcional.
+// Cliente MCP que llama al servidor DeepWiki por HTTP.
 // Optimizado para múltiples peticiones consecutivas sin bloqueos.
+// Reconexión automática de sesión ante errores.
 
 import logger from './logger.js';
 
 const MCP_URL = process.env.MCP_DEEPWIKI_URL || 'https://mcp.deepwiki.com/mcp';
-const TIMEOUT_MS = parseInt(process.env.MCP_TIMEOUT_MS || '120000', 10); // 120s por defecto
+const TIMEOUT_MS = parseInt(process.env.MCP_TIMEOUT_MS || '120000', 10);
 
 let requestId = 1;
 let cachedSessionId = null;
-let sessionAttempts = 0;
-const MAX_SESSION_ATTEMPTS = 5; // Aumentado para mayor tolerancia
 
 function tryGetSessionIdFromJson(text) {
   if (!text || typeof text !== 'string') return null;
@@ -23,19 +22,17 @@ function tryGetSessionIdFromJson(text) {
 }
 
 /**
- * Handshake MCP: initialize (2024-11-05) + initialized. Session ID opcional (header o body/SSE).
+ * Handshake MCP: initialize (2024-11-05) + initialized.
  * @param {AbortSignal} [signal]
- * @returns {Promise<string>} Session ID o '' si el servidor no lo envía (stateless).
+ * @returns {Promise<string>} Session ID o '' si el servidor es stateless.
  */
 async function handshake(signal) {
-  // Si ya tenemos sesión cacheada, intentar usarla primero (evita handshake repetido)
   if (cachedSessionId) {
-    logger.debug?.('[mcpClient] Usando sesión cacheada');
     return cachedSessionId;
   }
 
   const id = requestId++;
-  
+
   const initPayload = {
     jsonrpc: '2.0',
     id,
@@ -94,31 +91,19 @@ async function handshake(signal) {
   });
 
   if (!res2.ok) {
-    const errBody = await res2.text().catch(() => '');
-    logger.debug?.('[mcpClient] initialized notification failed', { status: res2.status, body: errBody?.slice(0, 200) });
-    // No lanzar error aquí, algunos servidores stateless no responden a initialized
-    logger.debug?.('[mcpClient] Continuando sin confirmed initialized (servidor puede ser stateless)');
+    // No lanzar error: algunos servidores stateless no responden a initialized
+    logger.warn('[mcpClient] initialized notification no confirmada (puede ser stateless)');
   }
 
-  // Cachear sesión si existe
   if (sessionId) {
     cachedSessionId = sessionId;
-    sessionAttempts = 0;
-  } else {
-    sessionAttempts++;
-    if (sessionAttempts > MAX_SESSION_ATTEMPTS) {
-      logger.warn('[mcpClient] Múltiples intentos sin sesión, el servidor podría estar sobrecargado');
-      // Resetear después de muchos intentos fallidos
-      cachedSessionId = null;
-      sessionAttempts = 0;
-    }
   }
 
   return sessionId || '';
 }
 
 /**
- * Reinicia la caché de sesión (útil para reconexión tras errores)
+ * Reinicia la caché de sesión (útil para reconexión tras errores).
  */
 export function resetSessionCache() {
   cachedSessionId = null;
@@ -144,16 +129,17 @@ function parseFirstJsonRpcFromSSE(raw) {
 
 /**
  * Llama a la herramienta ask_question del MCP DeepWiki.
+ * Reconexión automática si la sesión expiró (HTTP 404/410).
  * @param {string} repoName - "owner/repo"
  * @param {string} question - Pregunta del usuario
- * @returns {Promise<string>} - Texto de la respuesta (result.content[0].text)
+ * @returns {Promise<string>} - Texto de la respuesta
  */
 export async function callAskQuestion(repoName, question) {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS);
 
   try {
-    const sessionId = await handshake(controller.signal);
+    let sessionId = await handshake(controller.signal);
 
     const toolCallId = requestId++;
     const payload = {
@@ -172,15 +158,31 @@ export async function callAskQuestion(repoName, question) {
     };
     if (sessionId) reqHeaders['Mcp-Session-Id'] = sessionId;
 
-    const res = await fetch(MCP_URL, {
+    let res = await fetch(MCP_URL, {
       method: 'POST',
       headers: reqHeaders,
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
 
+    // Si la sesión expiró (404/410), reconectar y reintentar una vez
+    if ((res.status === 404 || res.status === 410) && sessionId) {
+      logger.warn(`[mcpClient] Sesión expirada (${res.status}). Reconectando...`);
+      resetSessionCache();
+      sessionId = await handshake(controller.signal);
+
+      reqHeaders['Mcp-Session-Id'] = sessionId || undefined;
+      res = await fetch(MCP_URL, {
+        method: 'POST',
+        headers: reqHeaders,
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+    }
+
     if (!res.ok) {
-      throw new Error(`MCP tools/call failed: ${res.status} ${res.statusText}`);
+      const errBody = await res.text().catch(() => '');
+      throw new Error(`MCP tools/call failed: ${res.status} ${res.statusText} - ${errBody.slice(0, 200)}`);
     }
 
     const ctype = res.headers.get('content-type') || '';

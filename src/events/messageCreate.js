@@ -4,8 +4,8 @@
 import { askAikoViaDeepWiki } from '../services/deepwikiService.js';
 import { splitMessageProfessional } from '../utils/splitMessage.js';
 import { orchestrator } from '../services/queueService.js';
+import { QueueFullError } from '../lib/errors.js';
 
-// Logger simple para evitar problemas de import
 const logger = {
   info: (...a) => console.log('[INFO]', ...a),
   error: (...a) => console.error('[ERROR]', ...a),
@@ -16,7 +16,6 @@ const MAX_LEN = 1900;
 const DEFAULT_REPO = 'maestroyaco/emu-s';
 
 // Mapeo de nombre corto en el hilo → repo completo
-// El nombre del hilo usa emuName.replace(/[^a-zA-Z0-9-]/g, '') y aquí se hace lowercase sin guiones
 const EMU_MAP = {
   'starlocofun': 'maestroyaco/emu-s',
   'bustemu7': 'maestroyaco/emu-b',
@@ -68,45 +67,53 @@ export default {
       const userIdLog = userId.slice(-6);
       logger.info(`[@Aiko] Encolando usuario …${userIdLog} hilo="${channel.name}" repo=${repo}`);
 
-      // Encolar la petición para procesamiento secuencial
-      orchestrator.enqueue(async () => {
-        logger.info(`[@Aiko] Procesando usuario …${userIdLog}`);
-        
-        try {
-          const responseText = await askAikoViaDeepWiki(repo, question);
-
-          if (!responseText || !responseText.trim()) {
-            await loadingMsg.edit('No recibí contenido. Prueba reformulando la pregunta.').catch(() => {});
-            return;
-          }
-
-          const pages = splitMessageProfessional(responseText, { maxLength: MAX_LEN });
-          if (!pages || pages.length === 0) {
-            await loadingMsg.edit('No se pudo formatear la respuesta.').catch(() => {});
-            return;
-          }
-
-          let firstContent = pages[0];
-          if (firstContent.length <= 1980) firstContent = `**Aiko:**\n${firstContent}`;
-          await loadingMsg.edit({ content: firstContent.slice(0, 1990), allowedMentions: { parse: [] } }).catch(() => {});
-
-          for (let i = 1; i < pages.length; i++) {
-            await channel.send({ content: pages[i], allowedMentions: { parse: [] } }).catch(() => {});
-          }
-          logger.info(`[@Aiko] Consulta usuario …${userIdLog} completada`);
-        } catch (err) {
-          logger.error('[@Aiko] error en job', err);
-          const isTimeout = err?.message === 'Job timeout';
-          const userMsg = isTimeout
-            ? '⏱ La consulta tardó demasiado. Puedes intentar de nuevo.'
-            : `❌ Error: ${(String(err?.message || err) || '').slice(0, 500)}`;
+      try {
+        orchestrator.enqueue(async () => {
+          logger.info(`[@Aiko] Procesando usuario …${userIdLog}`);
+          
           try {
-            await loadingMsg.edit(userMsg);
-          } catch (editErr) {
-            logger.error('[@Aiko] no se pudo enviar error al usuario', editErr?.message || editErr);
+            const responseText = await askAikoViaDeepWiki(repo, question);
+
+            if (!responseText || !responseText.trim()) {
+              await loadingMsg.edit('No recibí contenido. Prueba reformulando la pregunta.').catch(() => {});
+              return;
+            }
+
+            const pages = splitMessageProfessional(responseText, { maxLength: MAX_LEN });
+            if (!pages || pages.length === 0) {
+              await loadingMsg.edit('No se pudo formatear la respuesta.').catch(() => {});
+              return;
+            }
+
+            let firstContent = pages[0];
+            if (firstContent.length <= 1980) firstContent = `**Aiko:**\n${firstContent}`;
+            await loadingMsg.edit({ content: firstContent.slice(0, 1990), allowedMentions: { parse: [] } }).catch(() => {});
+
+            for (let i = 1; i < pages.length; i++) {
+              await channel.send({ content: pages[i], allowedMentions: { parse: [] } }).catch(() => {});
+            }
+            logger.info(`[@Aiko] Consulta usuario …${userIdLog} completada`);
+          } catch (err) {
+            logger.error('[@Aiko] error en job', err);
+            const isTimeout = err?.message === 'Job timeout';
+            const userMsg = isTimeout
+              ? '⏱ La consulta tardó demasiado. Puedes intentar de nuevo.'
+              : `❌ Error: ${(String(err?.message || err) || '').slice(0, 500)}`;
+            try {
+              await loadingMsg.edit(userMsg);
+            } catch (editErr) {
+              logger.error('[@Aiko] no se pudo enviar error al usuario', editErr?.message || editErr);
+            }
           }
+        });
+      } catch (err) {
+        if (err instanceof QueueFullError) {
+          await loadingMsg.edit('⏳ Aiko está procesando muchas consultas (cola llena). Intenta de nuevo en unos segundos.').catch(() => {});
+        } else {
+          logger.error('[@Aiko] error al encolar', err);
+          await loadingMsg.edit('❌ Error interno al procesar tu consulta.').catch(() => {});
         }
-      });
+      }
     } catch (err) {
       console.error('messageCreate error:', err);
     }

@@ -8,6 +8,11 @@ module.exports = {
       autorestart: true,
       watch: false,
       max_memory_restart: '300M',
+      // Reinicio con backoff: espera antes de relanzar tras crash
+      restart_delay: 3000,
+      // Máximo 10 reinicios en 60s antes de parar
+      max_restarts: 10,
+      min_uptime: '10s',
       env: {
         NODE_ENV: 'production',
       },
