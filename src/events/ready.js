@@ -1,9 +1,11 @@
 import { Events } from 'discord.js';
+import logger from '../lib/logger.js';
 
 export default {
-  name: Events.ClientReady, // Usamos la constante para el evento 'ready'
-  once: true, // Este evento solo debe ejecutarse una vez
+  name: Events.ClientReady,
+  once: true,
   execute(client) {
-    console.log(`🤖 Aiko listo como ${client.user.tag}`);
+    logger.info(`[Ready] Aiko conectado como ${client.user.tag}`);
+    logger.info(`[Ready] Sirviendo ${client.guilds.cache.size} servidor(es)`);
   },
 };

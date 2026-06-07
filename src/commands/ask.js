@@ -3,6 +3,7 @@
 import { SlashCommandBuilder, ChannelType } from 'discord.js';
 import _logger from '../lib/logger.js';
 import { askAikoViaDeepWiki } from '../services/deepwikiService.js';
+import { QueueFullError } from '../lib/errors.js';
 
 const logger = typeof _logger?.info === 'function' ? _logger : {
   info: (...a) => console.log('[INFO]', ...a),
@@ -66,7 +67,7 @@ const ALLOWED_CHANNEL_ID = process.env.AIKO_BOT_CHANNEL_ID || '';
 export async function execute(interaction) {
   const channel = interaction.channel;
 
-  // Primero: si están en un hilo → respuesta instantánea, NO enviar consulta
+  // Si están en un hilo → respuesta instantánea, NO enviar consulta
   if (channel?.isThread?.()) {
     await interaction.reply({
       content: [
@@ -110,60 +111,71 @@ export async function execute(interaction) {
   const questionLog = truncate(question, 60);
   logger.info(`[/aiko] En cola usuario …${userIdLog} emu=${repo} ask="${questionLog}"`);
 
-  orchestrator.enqueue(async () => {
-    try {
-      logger.info(`[/aiko] Procesando consulta usuario …${userIdLog} emu=${repo} ask="${questionLog}"`);
-      const responseText = await askAikoViaDeepWiki(repo, question);
-
-      if (!responseText || !responseText.trim()) {
-        await interaction.editReply('No recibí contenido de Aiko. Prueba reformulando la pregunta.');
-        return;
-      }
-
-      const pages = splitMessageProfessional(responseText, { maxLength: MAX_LEN });
-      if (!pages || pages.length === 0) {
-        await interaction.editReply('No se pudo formatear la respuesta para Discord.');
-        return;
-      }
-
-      const summary = buildSummaryCard({ userMention, emuName, question });
-      const replyMsg = await interaction.editReply({
-        content: summary.slice(0, 1990),
-        allowedMentions: { parse: [] },
-      });
-
-      const shortTitle = truncate(question, 40);
-      const ch = replyMsg?.channel;
-      const isGuildTextOrNews =
-        ch?.type === ChannelType.GuildText || ch?.type === ChannelType.GuildAnnouncement;
-      const canCreateThread = isGuildTextOrNews && typeof replyMsg.startThread === 'function';
-
-      if (canCreateThread) {
-        const emuShort = emuName.replace(/[^a-zA-Z0-9-]/g, '').slice(0, 20);
-        const thread = await replyMsg.startThread({
-          name: `aiko [${emuShort}] ${shortTitle}`,
-          autoArchiveDuration: THREAD_ARCHIVE_MIN,
-        });
-        for (const page of pages) {
-          await thread.send({ content: page, allowedMentions: { parse: [] } });
-        }
-      } else {
-        for (const page of pages) {
-          await interaction.followUp({ content: page, allowedMentions: { parse: [] } });
-        }
-      }
-      logger.info(`[/aiko] Consulta usuario …${userIdLog} completada`);
-    } catch (err) {
-      logger.error('[/aiko] error en cola', err);
-      const isTimeout = err?.message === 'Job timeout';
-      const userMsg = isTimeout
-        ? 'La consulta tardó demasiado. Puedes intentar de nuevo.'
-        : `❌ Error consultando Aiko: ${(String(err?.message || err) || '').slice(0, 1500)}`;
+  try {
+    orchestrator.enqueue(async () => {
       try {
-        await interaction.editReply(userMsg);
-      } catch (editErr) {
-        logger.error('[/aiko] no se pudo enviar error al usuario (interacción expirada?)', editErr?.message || editErr);
+        logger.info(`[/aiko] Procesando consulta usuario …${userIdLog} emu=${repo} ask="${questionLog}"`);
+        const responseText = await askAikoViaDeepWiki(repo, question);
+
+        if (!responseText || !responseText.trim()) {
+          await interaction.editReply('No recibí contenido de Aiko. Prueba reformulando la pregunta.');
+          return;
+        }
+
+        const pages = splitMessageProfessional(responseText, { maxLength: MAX_LEN });
+        if (!pages || pages.length === 0) {
+          await interaction.editReply('No se pudo formatear la respuesta para Discord.');
+          return;
+        }
+
+        const summary = buildSummaryCard({ userMention, emuName, question });
+        const replyMsg = await interaction.editReply({
+          content: summary.slice(0, 1990),
+          allowedMentions: { parse: [] },
+        });
+
+        const shortTitle = truncate(question, 40);
+        const ch = replyMsg?.channel;
+        const isGuildTextOrNews =
+          ch?.type === ChannelType.GuildText || ch?.type === ChannelType.GuildAnnouncement;
+        const canCreateThread = isGuildTextOrNews && typeof replyMsg.startThread === 'function';
+
+        if (canCreateThread) {
+          const emuShort = emuName.replace(/[^a-zA-Z0-9-]/g, '').slice(0, 20);
+          const thread = await replyMsg.startThread({
+            name: `aiko [${emuShort}] ${shortTitle}`,
+            autoArchiveDuration: THREAD_ARCHIVE_MIN,
+          });
+          for (const page of pages) {
+            await thread.send({ content: page, allowedMentions: { parse: [] } });
+          }
+        } else {
+          for (const page of pages) {
+            await interaction.followUp({ content: page, allowedMentions: { parse: [] } });
+          }
+        }
+        logger.info(`[/aiko] Consulta usuario …${userIdLog} completada`);
+      } catch (err) {
+        logger.error('[/aiko] error en cola', err);
+        const isTimeout = err?.message === 'Job timeout';
+        const userMsg = isTimeout
+          ? 'La consulta tardó demasiado. Puedes intentar de nuevo.'
+          : `❌ Error consultando Aiko: ${(String(err?.message || err) || '').slice(0, 1500)}`;
+        try {
+          await interaction.editReply(userMsg);
+        } catch (editErr) {
+          logger.error('[/aiko] no se pudo enviar error al usuario (interacción expirada?)', editErr?.message || editErr);
+        }
       }
+    });
+  } catch (err) {
+    if (err instanceof QueueFullError) {
+      await interaction.editReply(
+        '⏳ Aiko está procesando muchas consultas ahora mismo (cola llena). Intenta de nuevo en unos segundos.'
+      ).catch(() => {});
+    } else {
+      logger.error('[/aiko] error inesperado al encolar', err);
+      await interaction.editReply('❌ Error interno al procesar tu consulta.').catch(() => {});
     }
-  });
+  }
 }
