@@ -3,6 +3,7 @@
 // Usa el emu que se definió al crear el hilo (extraído del nombre).
 import { askAikoViaDeepWiki } from '../services/deepwikiService.js';
 import { splitMessageProfessional } from '../utils/splitMessage.js';
+import { orchestrator } from '../services/queueService.js';
 
 // Logger simple para evitar problemas de import
 const logger = {
@@ -12,7 +13,6 @@ const logger = {
 };
 
 const MAX_LEN = 1900;
-// Eliminado: MAX_PER_USER ya no se usa sin rate limiting
 const DEFAULT_REPO = 'maestroyaco/emu-s';
 
 // Mapeo de nombre corto en el hilo → repo completo
@@ -60,49 +60,53 @@ export default {
       }
 
       const userId = message.author.id;
-      // Eliminado: sistema de rate limiting para permitir uso libre
       
       const repo = extractRepoFromThreadName(channel.name);
       const loadingMsg = await channel.send('Consultando a Aiko…').catch(() => null);
       if (!loadingMsg) return;
 
       const userIdLog = userId.slice(-6);
-      logger.info(`[@Aiko] Procesando usuario …${userIdLog} hilo="${channel.name}" repo=${repo}`);
+      logger.info(`[@Aiko] Encolando usuario …${userIdLog} hilo="${channel.name}" repo=${repo}`);
 
-      try {
-        const responseText = await askAikoViaDeepWiki(repo, question);
-
-        if (!responseText || !responseText.trim()) {
-          await loadingMsg.edit('No recibí contenido. Prueba reformulando la pregunta.').catch(() => {});
-          return;
-        }
-
-        const pages = splitMessageProfessional(responseText, { maxLength: MAX_LEN });
-        if (!pages || pages.length === 0) {
-          await loadingMsg.edit('No se pudo formatear la respuesta.').catch(() => {});
-          return;
-        }
-
-        let firstContent = pages[0];
-        if (firstContent.length <= 1980) firstContent = `**Aiko:**\n${firstContent}`;
-        await loadingMsg.edit({ content: firstContent.slice(0, 1990), allowedMentions: { parse: [] } }).catch(() => {});
-
-        for (let i = 1; i < pages.length; i++) {
-          await channel.send({ content: pages[i], allowedMentions: { parse: [] } }).catch(() => {});
-        }
-        logger.info(`[@Aiko] Consulta usuario …${userIdLog} completada`);
-      } catch (err) {
-        logger.error('[@Aiko] error', err);
-        const isTimeout = err?.message === 'Job timeout';
-        const userMsg = isTimeout
-          ? 'La consulta tardó demasiado. Puedes intentar de nuevo.'
-          : `❌ Error: ${(String(err?.message || err) || '').slice(0, 500)}`;
+      // Encolar la petición para procesamiento secuencial
+      orchestrator.enqueue(async () => {
+        logger.info(`[@Aiko] Procesando usuario …${userIdLog}`);
+        
         try {
-          await loadingMsg.edit(userMsg);
-        } catch (editErr) {
-          logger.error('[@Aiko] no se pudo enviar error al usuario', editErr?.message || editErr);
+          const responseText = await askAikoViaDeepWiki(repo, question);
+
+          if (!responseText || !responseText.trim()) {
+            await loadingMsg.edit('No recibí contenido. Prueba reformulando la pregunta.').catch(() => {});
+            return;
+          }
+
+          const pages = splitMessageProfessional(responseText, { maxLength: MAX_LEN });
+          if (!pages || pages.length === 0) {
+            await loadingMsg.edit('No se pudo formatear la respuesta.').catch(() => {});
+            return;
+          }
+
+          let firstContent = pages[0];
+          if (firstContent.length <= 1980) firstContent = `**Aiko:**\n${firstContent}`;
+          await loadingMsg.edit({ content: firstContent.slice(0, 1990), allowedMentions: { parse: [] } }).catch(() => {});
+
+          for (let i = 1; i < pages.length; i++) {
+            await channel.send({ content: pages[i], allowedMentions: { parse: [] } }).catch(() => {});
+          }
+          logger.info(`[@Aiko] Consulta usuario …${userIdLog} completada`);
+        } catch (err) {
+          logger.error('[@Aiko] error en job', err);
+          const isTimeout = err?.message === 'Job timeout';
+          const userMsg = isTimeout
+            ? '⏱ La consulta tardó demasiado. Puedes intentar de nuevo.'
+            : `❌ Error: ${(String(err?.message || err) || '').slice(0, 500)}`;
+          try {
+            await loadingMsg.edit(userMsg);
+          } catch (editErr) {
+            logger.error('[@Aiko] no se pudo enviar error al usuario', editErr?.message || editErr);
+          }
         }
-      }
+      });
     } catch (err) {
       console.error('messageCreate error:', err);
     }

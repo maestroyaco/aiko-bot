@@ -1,12 +1,16 @@
 // src/lib/mcpClient.js
 // Cliente MCP que llama al servidor DeepWiki por HTTP. Compatible con 2024-11-05 y sesión opcional.
+// Optimizado para múltiples peticiones consecutivas sin bloqueos.
 
 import logger from './logger.js';
 
 const MCP_URL = process.env.MCP_DEEPWIKI_URL || 'https://mcp.deepwiki.com/mcp';
-const TIMEOUT_MS = 60_000;
+const TIMEOUT_MS = parseInt(process.env.MCP_TIMEOUT_MS || '120000', 10); // 120s por defecto
 
 let requestId = 1;
+let cachedSessionId = null;
+let sessionAttempts = 0;
+const MAX_SESSION_ATTEMPTS = 5; // Aumentado para mayor tolerancia
 
 function tryGetSessionIdFromJson(text) {
   if (!text || typeof text !== 'string') return null;
@@ -24,8 +28,14 @@ function tryGetSessionIdFromJson(text) {
  * @returns {Promise<string>} Session ID o '' si el servidor no lo envía (stateless).
  */
 async function handshake(signal) {
+  // Si ya tenemos sesión cacheada, intentar usarla primero (evita handshake repetido)
+  if (cachedSessionId) {
+    logger.debug?.('[mcpClient] Usando sesión cacheada');
+    return cachedSessionId;
+  }
+
   const id = requestId++;
-  // DeepWiki puede esperar 2024-11-05 o 2025-03-26; probamos 2024 primero (compatible con Python client)
+  
   const initPayload = {
     jsonrpc: '2.0',
     id,
@@ -37,6 +47,7 @@ async function handshake(signal) {
     },
   };
 
+  logger.info('[mcpClient] Iniciando handshake MCP...');
   const res = await fetch(MCP_URL, {
     method: 'POST',
     headers: {
@@ -65,8 +76,9 @@ async function handshake(signal) {
     }
   }
 
-  // Si no hay session ID, el servidor puede ser stateless: seguimos sin header (algunos MCP no lo usan)
-  // DeepWiki / transporte antiguo suele esperar "initialized"; spec 2025 usa "notifications/initialized"
+  logger.info(`[mcpClient] Handshake completado. Session ID: ${sessionId ? 'presente' : 'ausente (stateless)'}`);
+
+  // Notificación initialized
   const initNotifPayload = { jsonrpc: '2.0', method: 'initialized', params: {} };
   const headers2 = {
     'Content-Type': 'application/json',
@@ -83,11 +95,34 @@ async function handshake(signal) {
 
   if (!res2.ok) {
     const errBody = await res2.text().catch(() => '');
-    logger.error('[mcpClient] initialized notification failed', { status: res2.status, body: errBody?.slice(0, 200) });
-    throw new Error(`MCP initialized failed: ${res2.status}`);
+    logger.debug?.('[mcpClient] initialized notification failed', { status: res2.status, body: errBody?.slice(0, 200) });
+    // No lanzar error aquí, algunos servidores stateless no responden a initialized
+    logger.debug?.('[mcpClient] Continuando sin confirmed initialized (servidor puede ser stateless)');
+  }
+
+  // Cachear sesión si existe
+  if (sessionId) {
+    cachedSessionId = sessionId;
+    sessionAttempts = 0;
+  } else {
+    sessionAttempts++;
+    if (sessionAttempts > MAX_SESSION_ATTEMPTS) {
+      logger.warn('[mcpClient] Múltiples intentos sin sesión, el servidor podría estar sobrecargado');
+      // Resetear después de muchos intentos fallidos
+      cachedSessionId = null;
+      sessionAttempts = 0;
+    }
   }
 
   return sessionId || '';
+}
+
+/**
+ * Reinicia la caché de sesión (útil para reconexión tras errores)
+ */
+export function resetSessionCache() {
+  cachedSessionId = null;
+  logger.info('[mcpClient] Sesión cacheada reiniciada');
 }
 
 function parseFirstJsonRpcFromSSE(raw) {
